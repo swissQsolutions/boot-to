@@ -1,0 +1,182 @@
+#!/usr/bin/python3
+"""boot-to: pick the disk to boot from next (one time only) and reboot into it.
+
+  boot-to        choose a disk, confirm, reboot
+  boot-to -n     choose a disk, but don't reboot now
+  boot-to -l     only list the bootable disks
+  boot-to -c     cancel a previously chosen next boot
+
+Uses the UEFI BootNext variable, so the normal boot order never changes.
+USB disks without a firmware entry get one (outside the boot order) when chosen.
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+ESP_TYPES = {"c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "0xef"}
+LOADER = ("efi", "boot", "bootx64.efi")
+
+
+def run(*cmd):
+    return subprocess.run(cmd, check=True, text=True, stdout=subprocess.PIPE).stdout
+
+
+def firmware():
+    """Return (entries, current, next); entries are (number, name, device path)."""
+    out = run("efibootmgr", "-v")
+    entries = re.findall(r"^Boot([0-9A-Fa-f]{4})[* ] ([^\t\n]*)\t(.*)$", out, re.M)
+
+    def var(name):
+        m = re.search(rf"^{name}: ([0-9A-Fa-f]{{4}})", out, re.M)
+        return m and m[1]
+
+    return entries, var("BootCurrent"), var("BootNext")
+
+
+def partitions():
+    """Yield (disk, partition) for every partition of every real disk."""
+    cols = "NAME,PATH,TYPE,SIZE,MODEL,TRAN,FSTYPE,LABEL,PARTUUID,PARTTYPE,MOUNTPOINT"
+    for disk in json.loads(run("lsblk", "-J", "-o", cols))["blockdevices"]:
+        if disk["type"] == "disk":
+            for part in disk.get("children", []):
+                if part["type"] == "part":
+                    yield disk, part
+
+
+def points_to(path, part):
+    """Does a firmware device path refer to this partition?"""
+    uuid = (part["partuuid"] or "").lower()
+    path = path.lower()
+    mbr = re.fullmatch(r"([0-9a-f]{8})-([0-9a-f]{2})", uuid)
+    if mbr:
+        return f"hd({int(mbr[2], 16)},mbr,0x{mbr[1].lstrip('0')}," in path
+    return bool(uuid) and f",gpt,{uuid}," in path
+
+
+def has_loader(part):
+    """Does the partition contain \\EFI\\BOOT\\BOOTX64.EFI? Mounts read-only to look."""
+    def look(directory):
+        for name in LOADER:
+            directory = next((e.path for e in os.scandir(directory)
+                              if e.name.lower() == name), None)
+            if directory is None:
+                return False
+        return True
+
+    try:
+        if part["mountpoint"]:
+            return look(part["mountpoint"])
+        with tempfile.TemporaryDirectory(prefix="boot-to-") as tmp:
+            subprocess.run(["mount", "-t", "vfat", "-o", "ro,nosuid,nodev,noexec",
+                            part["path"], tmp], check=True, stderr=subprocess.DEVNULL)
+            try:
+                return look(tmp)
+            finally:
+                subprocess.run(["umount", tmp], check=True)
+    except (OSError, subprocess.CalledProcessError):
+        return False
+
+
+def targets():
+    entries, current, nxt = firmware()
+    found = []
+    for disk, part in partitions():
+        model = (disk["model"] or "unknown disk").strip()
+        where = f"{disk['name']:<8} {model} ({disk['size']})"
+        matches = [e for e in entries if points_to(e[2], part)]
+        for num, name, _ in matches:
+            note = " [running now]" if num == current else ""
+            note += " [chosen for next boot]" if num == nxt else ""
+            found.append({"num": num, "text": f"{where} - {name}{note}"})
+        if matches or part["fstype"] != "vfat":
+            continue
+        if part["parttype"] not in ESP_TYPES and disk["tran"] != "usb":
+            continue
+        if has_loader(part):
+            name = part["label"] or model
+            found.append({"num": None, "text": f"{where} - {name}",
+                          "disk": disk["path"], "part": part, "name": name})
+    return found
+
+
+def create_entry(target):
+    with open(f"/sys/class/block/{target['part']['name']}/partition") as f:
+        partnum = f.read().strip()
+    before = {e[0] for e in firmware()[0]}
+    # -C creates the entry without adding it to BootOrder
+    run("efibootmgr", "-C", "-d", target["disk"], "-p", partnum,
+        "-L", target["name"], "-l", r"\EFI\BOOT\BOOTX64.EFI")
+    new = [e[0] for e in firmware()[0]
+           if e[0] not in before and points_to(e[2], target["part"])]
+    if len(new) != 1:
+        sys.exit("The firmware did not keep the new boot entry; nothing was chosen.")
+    return new[0]
+
+
+def whiptail(*args):
+    """Show a dialog; return its answer, or None if cancelled."""
+    p = subprocess.run(["whiptail", "--title", "boot-to", *args],
+                       stderr=subprocess.PIPE, text=True)
+    if p.returncode not in (0, 1, 255) or (p.returncode == 255 and p.stderr):
+        sys.exit(f"whiptail failed: {p.stderr}")
+    return p.stderr if p.returncode == 0 else None
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("-n", "--no-reboot", action="store_true", help="set it, don't reboot")
+    g.add_argument("-l", "--list", action="store_true", help="list bootable disks")
+    g.add_argument("-c", "--cancel", action="store_true", help="undo the chosen next boot")
+    args = ap.parse_args()
+
+    if not os.path.isdir("/sys/firmware/efi"):
+        sys.exit("This system was not booted in UEFI mode.")
+    if os.geteuid() != 0:
+        os.execvp("sudo", ["sudo", "/usr/bin/python3", os.path.realpath(__file__),
+                           *sys.argv[1:]])
+
+    if args.cancel:
+        if firmware()[2]:
+            run("efibootmgr", "-N")
+        print("Next boot follows the normal boot order.")
+        return
+
+    found = targets()
+    if not found:
+        sys.exit("No bootable disks found.")
+    if args.list:
+        print("\n".join(t["text"] for t in found))
+        return
+
+    items = [s for i, t in enumerate(found, 1) for s in (str(i), t["text"])]
+    choice = whiptail("--menu", "Boot from which disk next?", "20", "100", "10", *items)
+    if choice is None:
+        sys.exit("Cancelled, nothing changed.")
+    target = found[int(choice) - 1]
+    if not args.no_reboot and whiptail(
+            "--yesno", f"Reboot now into:\n\n{target['text']}\n\nSave your work first.",
+            "14", "100") is None:
+        sys.exit("Cancelled, nothing changed.")
+
+    num = target["num"] or create_entry(target)
+    run("efibootmgr", "-n", num)
+    if (firmware()[2] or "").upper() != num.upper():
+        sys.exit("The firmware did not accept the choice; not rebooting.")
+    print(f"Next boot: {target['text']}")
+    if not args.no_reboot:
+        subprocess.run(["systemctl", "reboot"], check=True)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except subprocess.CalledProcessError as e:
+        sys.exit(f"Command failed: {' '.join(e.cmd)}")
+    except KeyboardInterrupt:
+        sys.exit("\nCancelled.")
